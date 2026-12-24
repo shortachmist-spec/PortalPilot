@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portalpilot"
+description = "Find network login pages and common Netplan mistakes on headless Linux servers."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6.0"]
+dynamic = ["version"]
+
+[project.scripts]
+portalpilot = "portalpilot:main"
+
+[tool.setuptools]
+py-modules = ["portalpilot"]
+
+[tool.setuptools.dynamic]
+version = { attr = "portalpilot.__version__" }
