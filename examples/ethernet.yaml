@@ -1,0 +1,9 @@
+# Wired network with an automatic address, as found in many dormitory rooms.
+# Replace eth0 with the name shown by: ip link
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      dhcp4: true
+      optional: true
