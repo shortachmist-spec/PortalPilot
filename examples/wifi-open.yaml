@@ -1,0 +1,10 @@
+# Open Wi-Fi without a password, common where a login page is used.
+# Replace wlan0 and the Wi-Fi name. Test safely: sudo netplan try
+network:
+  version: 2
+  renderer: networkd
+  wifis:
+    wlan0:
+      dhcp4: true
+      access-points:
+        "YOUR-WIFI-NAME": {}
