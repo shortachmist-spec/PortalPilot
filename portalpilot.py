@@ -2,6 +2,7 @@
 
 Usage:
     portalpilot detect
+    portalpilot login [--url ADDRESS]
     portalpilot netplan [FILE ...]
 """
 
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import http.cookiejar
 import ipaddress
 import re
 import stat
@@ -16,9 +18,10 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from getpass import getpass
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 try:
     import yaml
@@ -112,6 +115,256 @@ def detect(probes=PROBES, timeout: float = 5.0) -> Detection:
             return Detection(PORTAL, login_url)
         # Any other status is probably a problem with the probe: try the next.
     return Detection(OFFLINE)
+
+
+# --- Guided sign-in ---------------------------------------------------------
+
+MAX_PAGE = 512 * 1024
+MAX_STEPS = 5
+TEXT_LINES = 30
+
+
+def _safe(text: str) -> str:
+    """Remove control characters, so a page cannot manipulate the terminal."""
+    return "".join(char for char in text if char.isprintable())
+
+
+@dataclass
+class Field:
+    name: str
+    kind: str  # "text", "password", "hidden", "checkbox", "radio", "select", ...
+    value: str = ""
+    checked: bool = False
+    options: tuple = ()
+
+
+@dataclass
+class Form:
+    action: str
+    method: str
+    fields: list
+    button: tuple | None = None  # (name, value) of the first submit button
+
+
+class _Page(HTMLParser):
+    """Collect forms and readable text from a login page."""
+
+    SKIP = ("script", "style", "title")
+
+    def __init__(self):
+        super().__init__()
+        self.forms: list[Form] = []
+        self.text: list[str] = []
+        self.links: list[str] = []
+        self._form: Form | None = None
+        self._select: Field | None = None
+        self._selected = False
+        self._textarea: Field | None = None
+        self._option: str | None = None
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        values = {name: value or "" for name, value in attrs}
+        if tag in self.SKIP:
+            self._skip += 1
+        elif tag == "a" and values.get("href"):
+            self.links.append(values["href"])
+        elif tag == "form":
+            method = values.get("method", "get").lower()
+            self._form = Form(values.get("action", ""), method, [])
+            self.forms.append(self._form)
+        elif self._form is None:
+            return
+        elif tag == "input":
+            self._add_input(values)
+        elif tag == "button" and values.get("type", "submit").lower() == "submit":
+            self._add_button(values)
+        elif tag == "select" and values.get("name"):
+            self._select = Field(values["name"], "select")
+            self._selected = False
+            self._form.fields.append(self._select)
+        elif tag == "option" and self._select:
+            value = values.get("value")
+            self._option = value
+            if value is not None:
+                self._add_option(value, "selected" in values)
+        elif tag == "textarea" and values.get("name"):
+            self._textarea = Field(values["name"], "text")
+            self._form.fields.append(self._textarea)
+
+    def _add_input(self, values):
+        kind = values.get("type", "text").lower()
+        name = values.get("name", "")
+        if kind in ("submit", "image"):
+            self._add_button(values)
+        elif name and kind not in ("button", "reset", "file"):
+            default = "on" if kind in ("checkbox", "radio") else ""
+            field = Field(name, kind, values.get("value", default), "checked" in values)
+            self._form.fields.append(field)
+
+    def _add_button(self, values):
+        if values.get("name") and self._form.button is None:
+            self._form.button = (values["name"], values.get("value", ""))
+
+    def _add_option(self, value, selected):
+        self._select.options += (value,)
+        if selected or (len(self._select.options) == 1 and not self._selected):
+            self._select.value = value
+            self._selected = self._selected or selected
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self._skip = max(0, self._skip - 1)
+        elif tag == "form":
+            self._form = None
+        elif tag == "select":
+            self._select = None
+        elif tag == "textarea":
+            self._textarea = None
+
+    def handle_data(self, data):
+        if self._textarea:
+            self._textarea.value += data
+            return
+        text = " ".join(_safe(part) for part in data.split())
+        if not text or self._skip:
+            return
+        if self._select and self._option is None:
+            self._add_option(text, False)  # <option>Without a value</option>
+            self._option = text
+        self.text.append(text)
+
+
+def _open_page(opener, url: str, timeout: float, data: dict | None = None):
+    """Return (final URL, page) after following redirects."""
+    body = urlencode(data).encode() if data is not None else None
+    request = urllib.request.Request(url, data=body)
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        response = error  # Many login pages answer with an error status.
+    with response:
+        html = response.read(MAX_PAGE).decode("utf-8", "replace")
+        final_url = response.geturl()
+    page = _Page()
+    page.feed(html)
+    refresh = _MetaRefresh()
+    refresh.feed(html)
+    page.refresh = _clean_url(final_url, refresh.target)
+    return final_url, page
+
+
+def _choose_form(forms: list) -> Form | None:
+    """Prefer the form that asks for a password, then the one with most fields."""
+    if not forms:
+        return None
+    return max(
+        forms,
+        key=lambda form: (any(f.kind == "password" for f in form.fields), len(form.fields)),
+    )
+
+
+def _fill_form(form: Form, ask, ask_secret) -> dict:
+    """Ask the user for every visible field. Nothing is ticked automatically."""
+    data: dict[str, str] = {}
+    radios: dict[str, list] = {}
+    for field in form.fields:
+        label = _safe(field.name)
+        if field.kind == "hidden":
+            data[field.name] = field.value
+        elif field.kind == "radio":
+            radios.setdefault(field.name, []).append(field)
+        elif field.kind == "checkbox":
+            answer = ask(f"Tick the box '{label}'? [y/N] ")
+            if answer.strip().lower() in ("y", "yes"):
+                data[field.name] = field.value
+        elif field.kind == "password":
+            data[field.name] = ask_secret(f"{label} (hidden): ")
+        elif field.kind == "select":
+            data[field.name] = _choose(label, field.options, field.value, ask)
+        else:
+            default = f" [{_safe(field.value)}]" if field.value else ""
+            data[field.name] = ask(f"{label}{default}: ") or field.value
+    for name, choices in radios.items():
+        values = tuple(f.value for f in choices)
+        default = next((f.value for f in choices if f.checked), values[0])
+        data[name] = _choose(_safe(name), values, default, ask)
+    if form.button:
+        data[form.button[0]] = form.button[1]
+    return data
+
+
+def _choose(label: str, options: tuple, default: str, ask) -> str:
+    if not options:
+        return default
+    print(f"{label}:")
+    for number, option in enumerate(options, 1):
+        print(f"  {number}. {_safe(option)}")
+    answer = ask(f"Number [{options.index(default) + 1 if default in options else 1}]: ").strip()
+    if answer.isdigit() and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1]
+    return default
+
+
+def _show_page(url: str, page: _Page) -> None:
+    print(f"\n--- {_safe(url)}")
+    for line in page.text[:TEXT_LINES]:
+        print(f"  {line}")
+    if len(page.text) > TEXT_LINES:
+        print("  ... (page text shortened)")
+    links = [link for link in (_clean_url(url, href) for href in page.links) if link]
+    if links:
+        print("Links on this page:")
+        for link in links[:8]:
+            print(f"  {link}")
+    print("---")
+
+
+def login(url: str, ask=input, ask_secret=getpass, timeout: float = 15.0) -> bool:
+    """Walk through the forms of a login page. Return True if one was sent."""
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+    )
+    url, page = _open_page(opener, url, timeout)
+    sent = False
+    for _ in range(MAX_STEPS):
+        form = _choose_form(page.forms)
+        if form is None:
+            if not page.refresh:
+                break
+            url, page = _open_page(opener, page.refresh, timeout)
+            continue
+
+        target = _clean_url(url, form.action or url)
+        if target is None:
+            print("This form points to an address that PortalPilot will not use.")
+            break
+        _show_page(url, page)
+        data = _fill_form(form, ask, ask_secret)
+
+        parts = urlsplit(target)
+        print(f"\nYour answers will be sent to: {_safe(parts.netloc)}")
+        if parts.scheme != "https":
+            print("WARNING: this connection is not encrypted. Others may read what you send.")
+        if ask("Send? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing was sent.")
+            break
+
+        if form.method == "post":
+            url, page = _open_page(opener, target, timeout, data)
+        else:
+            query = urlencode(data)
+            url, page = _open_page(opener, parts._replace(query=query, fragment="").geturl(), timeout)
+        sent = True
+        if not _choose_form(page.forms) and not page.refresh:
+            break
+        if detect(timeout=5.0).state == ONLINE:
+            break
+    if not sent and not _choose_form(page.forms):
+        print("No form found. This login page probably needs JavaScript.")
+        print("See the README for how to open it from another computer.")
+    return sent
 
 
 # --- Netplan checks ---------------------------------------------------------
@@ -285,11 +538,43 @@ def _run_detect(args: argparse.Namespace) -> int:
             print(f"Address: {result.login_url}")
         else:
             print("The network did not say where its login page is.")
-        print("See the README for a way to open it from another computer.")
+        print("To sign in here, run: portalpilot login")
     else:
         print("Offline: no answer from the internet or from a login page.")
         print("Check the connection, then try: portalpilot netplan")
     return EXIT_CODES[result.state]
+
+
+def _run_login(args: argparse.Namespace) -> int:
+    url = args.url
+    if url is None:
+        result = detect()
+        if result.state == ONLINE:
+            print("Already online, there is nothing to sign in to.")
+            return 0
+        if result.login_url is None:
+            print("No login page address found. If you know it, use: portalpilot login --url ADDRESS")
+            return EXIT_CODES[result.state]
+        url = result.login_url
+    elif _clean_url(url, url) is None:
+        print("The address must start with http:// or https://", file=sys.stderr)
+        return 2
+
+    try:
+        sent = login(url, timeout=args.timeout)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        print(f"Could not open the login page: {_safe(str(error))}", file=sys.stderr)
+        return 2
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
+        return 2
+
+    state = detect().state
+    if state == ONLINE:
+        print("Online: you are connected.")
+    elif sent:
+        print("Still not online. Check your details, or try again.")
+    return EXIT_CODES[state]
 
 
 def _run_netplan(args: argparse.Namespace) -> int:
@@ -343,6 +628,13 @@ def main(argv: list[str] | None = None) -> int:
         "--timeout", type=float, default=5.0, help="seconds to wait per check (default: 5)"
     )
     detect_parser.set_defaults(run=_run_detect)
+
+    login_parser = commands.add_parser("login", help="sign in on a login page, step by step")
+    login_parser.add_argument("--url", help="address of the login page (default: detect it)")
+    login_parser.add_argument(
+        "--timeout", type=float, default=15.0, help="seconds to wait per page (default: 15)"
+    )
+    login_parser.set_defaults(run=_run_login)
 
     netplan_parser = commands.add_parser("netplan", help="check Netplan files, changes nothing")
     netplan_parser.add_argument(

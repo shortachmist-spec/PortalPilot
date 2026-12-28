@@ -159,6 +159,15 @@ class NetplanTests(unittest.TestCase):
         self.assertNotIn("secretpass", self.messages(text)[0])
 
 
+class ExampleTests(unittest.TestCase):
+    def test_examples_pass_the_check(self):
+        files = sorted(Path(__file__).parent.glob("examples/*.yaml"))
+        self.assertEqual(len(files), 3)
+        for path in files:
+            with self.subTest(path.name):
+                self.assertEqual(portalpilot.check_netplan(path.read_text("utf-8")), [])
+
+
 class CommandLineTests(unittest.TestCase):
     def run_netplan(self, text):
         with tempfile.TemporaryDirectory() as folder:

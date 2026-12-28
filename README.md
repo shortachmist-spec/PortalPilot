@@ -2,7 +2,7 @@
 
 Connect headless Linux servers to Wi-Fi and wired networks that require a login page.
 
-> **Status: early development.** PortalPilot can detect login pages and check Netplan files. It cannot sign in for you yet, there is no release, and it has not been tested on many real networks.
+> **Status: early development.** PortalPilot can detect login pages and check Netplan files. The guided sign-in is experimental: it works with plain HTML forms, not with pages that need JavaScript. There is no release, and it has not been tested on real hotel, campus or dormitory networks.
 
 ## The problem
 
@@ -29,12 +29,20 @@ On a network with a login page, the output looks like this:
 ```text
 Login page found: this network wants you to sign in.
 Address: https://login.example/start
-See the README for a way to open it from another computer.
+To sign in here, run: portalpilot login
 ```
 
 PortalPilot requests a small test page from Google and, if that fails, one from Mozilla. A login page changes the answer, and that is how it is recognised.
 
 Exit codes: `0` online, `1` login page found, `3` offline.
+
+### Sign in from the terminal (experimental)
+
+```sh
+python3 portalpilot.py login
+```
+
+PortalPilot shows the text and links of the login page, asks you for each field, and tells you where your answers will go. Nothing is ticked or sent without your "yes". Passwords are not shown or stored. If the address is not found automatically, use `login --url ADDRESS`.
 
 ### Check your Netplan files
 
@@ -59,7 +67,7 @@ Exit codes: `0` no errors, `1` errors found, `2` a file could not be checked.
 
 ## Signing in from another computer
 
-Until PortalPilot can guide you through the login, an SSH tunnel can help. You need a second connection to the server, such as a network cable to your laptop.
+If the guided sign-in does not work, an SSH tunnel can help. You need a second connection to the server, such as a network cable to your laptop.
 
 1. On your laptop, run `ssh -D 1080 user@server`.
 2. In Firefox, set a manual SOCKS v5 proxy: host `127.0.0.1`, port `1080`. Turn on DNS through the proxy.
@@ -72,8 +80,8 @@ The login page then sees the server instead of your laptop. This does not work o
 
 - [x] Detect captive portals
 - [x] Check for common Netplan errors
+- [x] Guided sign-in for simple login forms (experimental)
 - [ ] Test on real hotel, campus and dormitory networks
-- [ ] Guided sign-in for simple login forms
 - [ ] Suggest fixes for Netplan errors
 - [ ] First release
 
@@ -81,9 +89,13 @@ The login page then sees the server instead of your laptop. This does not work o
 
 PortalPilot is for signing in to networks you are allowed to use, with your own access details. Bypassing logins, payment or access controls is not a goal.
 
+## Help
+
+See [troubleshooting](docs/troubleshooting.md) and the [example Netplan files](examples/).
+
 ## Contributing
 
-Ideas and experience reports are welcome. If a login page has kept your server offline, please open an issue and describe the type of network, your Linux distribution and what happened. Remove passwords, room numbers and other personal details first.
+Read [CONTRIBUTING.md](CONTRIBUTING.md). Ideas and experience reports are welcome. If a login page has kept your server offline, please open an issue and describe the type of network, your Linux distribution and what happened. Remove passwords, room numbers and other personal details first.
 
 To run the tests:
 

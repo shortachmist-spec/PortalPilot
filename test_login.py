@@ -1,0 +1,140 @@
+"""Tests for the guided sign-in, against a local server that plays the portal."""
+
+import contextlib
+import io
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+from urllib.parse import parse_qs
+
+import portalpilot
+
+LOGIN_PAGE = """
+<html><head><title>x</title><script>ignored()</script></head><body>
+<h1>Dorm network</h1><p>Please accept the rules.\x1b[2J</p>
+<a href="/terms">Terms of use</a>
+<form action="/submit" method="post">
+  <input type="hidden" name="token" value="abc">
+  <input name="username">
+  <input type="password" name="password">
+  <select name="building"><option value="a">A</option><option value="b">B</option></select>
+  <input type="checkbox" name="accept">
+  <input type="submit" name="go" value="Sign in">
+</form></body></html>
+"""
+
+
+class Portal(BaseHTTPRequestHandler):
+    pages: dict = {}
+    received: list = []
+
+    def do_GET(self):
+        self._reply(self.pages.get(self.path.split("?")[0], "Not found"))
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        data = parse_qs(self.rfile.read(length).decode())
+        self.received.append((data, self.headers.get("Cookie")))
+        self._reply("<p>Welcome</p>")
+
+    def _reply(self, body):
+        self.send_response(200)
+        self.send_header("Set-Cookie", "session=1")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+class LoginTests(unittest.TestCase):
+    def setUp(self):
+        Portal.received = []
+        Portal.pages = {"/": LOGIN_PAGE}
+        self.server = HTTPServer(("127.0.0.1", 0), Portal)
+        thread = threading.Thread(target=self.server.serve_forever)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/"
+
+    def run_login(self, answers, secret="s3cret-pass"):
+        """Answer the questions in order and return (sent, output)."""
+        replies = iter(answers)
+        output = io.StringIO()
+        offline = mock.patch.object(
+            portalpilot, "detect", return_value=portalpilot.Detection("offline")
+        )
+        with offline, contextlib.redirect_stdout(output):
+            sent = portalpilot.login(
+                self.url, ask=lambda _: next(replies), ask_secret=lambda _: secret
+            )
+        return sent, output.getvalue()
+
+    def test_sends_answers_with_cookie(self):
+        sent, output = self.run_login(["kim", "2", "y", "y"])
+        self.assertTrue(sent)
+        data, cookie = Portal.received[0]
+        self.assertEqual(
+            data,
+            {
+                "token": ["abc"],
+                "username": ["kim"],
+                "password": ["s3cret-pass"],
+                "building": ["b"],
+                "accept": ["on"],
+                "go": ["Sign in"],
+            },
+        )
+        self.assertEqual(cookie, "session=1")
+        self.assertNotIn("s3cret-pass", output)
+
+    def test_nothing_is_sent_without_yes(self):
+        sent, output = self.run_login(["kim", "", "y", ""])
+        self.assertFalse(sent)
+        self.assertEqual(Portal.received, [])
+        self.assertIn("Nothing was sent", output)
+
+    def test_box_is_not_ticked_automatically(self):
+        self.run_login(["kim", "", "", "y"])
+        data, _ = Portal.received[0]
+        self.assertNotIn("accept", data)
+        self.assertEqual(data["building"], ["a"])
+
+    def test_shows_page_safely_and_warns_without_encryption(self):
+        _, output = self.run_login(["kim", "", "", "n"])
+        self.assertIn("Please accept the rules.", output)
+        self.assertIn(self.url + "terms", output)
+        self.assertIn("not encrypted", output)
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("ignored()", output)
+
+    def test_follows_meta_refresh(self):
+        Portal.pages = {
+            "/": '<meta http-equiv="refresh" content="0; url=/real">',
+            "/real": LOGIN_PAGE,
+        }
+        sent, _ = self.run_login(["kim", "", "y", "y"])
+        self.assertTrue(sent)
+
+    def test_page_without_form(self):
+        Portal.pages = {"/": "<div id=app></div><script>render()</script>"}
+        sent, output = self.run_login([])
+        self.assertFalse(sent)
+        self.assertIn("JavaScript", output)
+
+    def test_form_with_unsafe_target_is_refused(self):
+        Portal.pages = {"/": '<form action="file:///etc/passwd"><input name=a></form>'}
+        sent, output = self.run_login([])
+        self.assertFalse(sent)
+        self.assertIn("will not use", output)
+
+    def test_address_must_be_web_address(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(portalpilot.main(["login", "--url", "file:///etc/passwd"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
