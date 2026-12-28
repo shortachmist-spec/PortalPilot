@@ -136,6 +136,9 @@ class Field:
     value: str = ""
     checked: bool = False
     options: tuple = ()
+    names: tuple = ()  # what the page shows for each option
+    id: str = ""
+    label: str = ""  # text of the <label>, placeholder or aria-label
 
 
 @dataclass
@@ -157,6 +160,9 @@ class _Page(HTMLParser):
         self.text: list[str] = []
         self.links: list[str] = []
         self.base: str | None = None  # from <base href="...">
+        self.labels: dict[str, str] = {}  # <label for="id">
+        self._label: tuple | None = None  # (for, text parts, fields inside)
+        self._in_option = False
         self._option_selected = False
         self._form: Form | None = None
         self._select: Field | None = None
@@ -171,6 +177,8 @@ class _Page(HTMLParser):
             self._skip += 1
         elif tag == "base" and values.get("href") and self.base is None:
             self.base = values["href"]
+        elif tag == "label":
+            self._label = (values.get("for", ""), [], [])
         elif tag == "a" and values.get("href"):
             self.links.append(values["href"])
         elif tag == "form":
@@ -188,16 +196,17 @@ class _Page(HTMLParser):
         elif tag == "select" and values.get("name"):
             self._select = Field(values["name"], "select")
             self._selected = False
-            self._form.fields.append(self._select)
+            self._add_field(self._select, values)
         elif tag == "option" and self._select:
             value = values.get("value")
             self._option = value
             self._option_selected = "selected" in values
+            self._in_option = True
             if value is not None:
                 self._add_option(value, "selected" in values)
         elif tag == "textarea" and values.get("name"):
             self._textarea = Field(values["name"], "text")
-            self._form.fields.append(self._textarea)
+            self._add_field(self._textarea, values)
 
     def _add_input(self, values):
         kind = values.get("type", "text").lower()
@@ -207,7 +216,14 @@ class _Page(HTMLParser):
         elif name and kind not in ("button", "reset", "file"):
             default = "on" if kind in ("checkbox", "radio") else ""
             field = Field(name, kind, values.get("value", default), "checked" in values)
-            self._form.fields.append(field)
+            self._add_field(field, values)
+
+    def _add_field(self, field, values):
+        field.id = values.get("id", "")
+        field.label = values.get("aria-label") or values.get("placeholder", "")
+        self._form.fields.append(field)
+        if self._label:
+            self._label[2].append(field)
 
     def _add_button(self, values):
         if values.get("name") and self._form.button is None:
@@ -215,6 +231,7 @@ class _Page(HTMLParser):
 
     def _add_option(self, value, selected):
         self._select.options += (value,)
+        self._select.names += (value,)
         if selected or (len(self._select.options) == 1 and not self._selected):
             self._select.value = value
             self._selected = self._selected or selected
@@ -228,6 +245,17 @@ class _Page(HTMLParser):
             self._select = None
         elif tag == "textarea":
             self._textarea = None
+        elif tag == "option":
+            self._in_option = False
+        elif tag == "label" and self._label:
+            target, parts, fields = self._label
+            text = " ".join(parts).rstrip(" :*")
+            if text and target:
+                self.labels[target] = text
+            elif text:
+                for field in fields:
+                    field.label = text
+            self._label = None
 
     def handle_data(self, data):
         if self._textarea:
@@ -239,6 +267,10 @@ class _Page(HTMLParser):
         if self._select and self._option is None:
             self._add_option(text, self._option_selected)  # <option>No value</option>
             self._option = text
+        if self._select and self._in_option:
+            self._select.names = self._select.names[:-1] + (text,)
+        elif self._label:
+            self._label[1].append(text)
         self.text.append(text)
 
 
@@ -271,12 +303,14 @@ def _choose_form(forms: list) -> Form | None:
     )
 
 
-def _fill_form(form: Form, ask, ask_secret) -> dict:
+def _fill_form(form: Form, labels: dict, ask, ask_secret) -> dict:
     """Ask the user for every visible field. Nothing is ticked automatically."""
     data: dict[str, str] = {}
     radios: dict[str, list] = {}
     for field in form.fields:
-        label = _safe(field.name)
+        # Keep the internal name: a page could label its fields misleadingly.
+        text = _safe(labels.get(field.id) or field.label)
+        label = f"{text} ({_safe(field.name)})" if text else _safe(field.name)
         if field.kind == "hidden":
             data[field.name] = field.value
         elif field.kind == "radio":
@@ -288,25 +322,26 @@ def _fill_form(form: Form, ask, ask_secret) -> dict:
         elif field.kind == "password":
             data[field.name] = ask_secret(f"{label} (hidden): ")
         elif field.kind == "select":
-            data[field.name] = _choose(label, field.options, field.value, ask)
+            data[field.name] = _choose(label, field.options, field.names, field.value, ask)
         else:
             default = f" [{_safe(field.value)}]" if field.value else ""
             data[field.name] = ask(f"{label}{default}: ") or field.value
     for name, choices in radios.items():
         values = tuple(f.value for f in choices)
         default = next((f.value for f in choices if f.checked), values[0])
-        data[name] = _choose(_safe(name), values, default, ask)
+        shown = tuple(labels.get(f.id) or f.label or f.value for f in choices)
+        data[name] = _choose(_safe(name), values, shown, default, ask)
     if form.button:
         data[form.button[0]] = form.button[1]
     return data
 
 
-def _choose(label: str, options: tuple, default: str, ask) -> str:
+def _choose(label: str, options: tuple, names: tuple, default: str, ask) -> str:
     if not options:
         return default
     print(f"{label}:")
-    for number, option in enumerate(options, 1):
-        print(f"  {number}. {_safe(option)}")
+    for number, shown in enumerate(names, 1):
+        print(f"  {number}. {_safe(shown)}")
     answer = ask(f"Number [{options.index(default) + 1 if default in options else 1}]: ").strip()
     if answer.isdigit() and 1 <= int(answer) <= len(options):
         return options[int(answer) - 1]
@@ -351,7 +386,7 @@ def login(url: str, ask=input, ask_secret=getpass, timeout: float = 15.0) -> boo
             print("This form points to an address that PortalPilot will not use.")
             break
         _show_page(url, page)
-        data = _fill_form(form, ask, ask_secret)
+        data = _fill_form(form, page.labels, ask, ask_secret)
 
         parts = urlsplit(target)
         print(f"\nYour answers will be sent to: {_safe(parts.netloc)}")

@@ -159,6 +159,51 @@ class LoginTests(unittest.TestCase):
         _, output = self.run_login(["x", "n"])
         self.assertIn(self.url + "portal/terms", output)
 
+    def questions(self, html, answers):
+        """Return the questions asked for a page, with everything printed."""
+        Portal.pages = {"/": html}
+        asked = []
+        replies = iter(answers)
+
+        def ask(question):
+            asked.append(question)
+            return next(replies)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            portalpilot.login(self.url, ask=ask, ask_secret=ask)
+        return asked, output.getvalue()
+
+    def test_questions_use_the_labels_of_the_page(self):
+        asked, _ = self.questions(
+            '<form><label for="u">Room number:</label><input id="u" name="f1">'
+            '<label>Access code <input type="password" name="f2"></label>'
+            '<input name="f3" placeholder="E-mail">'
+            '<label><input type="checkbox" name="f4"> I accept the rules</label>'
+            '<input name="f5"></form>',
+            ["", "", "", "", "", "n"],
+        )
+        self.assertEqual(
+            asked[:5],
+            [
+                "Room number (f1): ",
+                "Access code (f2) (hidden): ",
+                "E-mail (f3): ",
+                "Tick the box 'I accept the rules (f4)'? [y/N] ",
+                "f5: ",
+            ],
+        )
+
+    def test_choices_show_their_text(self):
+        _, output = self.questions(
+            '<form><select name="s"><option value="1">North house</option></select>'
+            '<input type="radio" name="r" value="7" id="a"><label for="a">One day</label>'
+            "</form>",
+            ["", "", "n"],
+        )
+        self.assertIn("1. North house", output)
+        self.assertIn("1. One day", output)
+
     def test_address_must_be_web_address(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(portalpilot.main(["login", "--url", "file:///etc/passwd"]), 2)

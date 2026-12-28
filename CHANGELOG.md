@@ -7,3 +7,4 @@
 - `netplan`: check Netplan files for common mistakes.
 - Example Netplan files and a troubleshooting guide.
 - Fixed in `login`: disabled fields are no longer sent, a preselected option without a value stays the default, and `<base href>` is respected.
+- `login` asks with the labels of the login page and shows the text of each choice.
