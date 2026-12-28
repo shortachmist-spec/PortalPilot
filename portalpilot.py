@@ -156,6 +156,8 @@ class _Page(HTMLParser):
         self.forms: list[Form] = []
         self.text: list[str] = []
         self.links: list[str] = []
+        self.base: str | None = None  # from <base href="...">
+        self._option_selected = False
         self._form: Form | None = None
         self._select: Field | None = None
         self._selected = False
@@ -167,6 +169,8 @@ class _Page(HTMLParser):
         values = {name: value or "" for name, value in attrs}
         if tag in self.SKIP:
             self._skip += 1
+        elif tag == "base" and values.get("href") and self.base is None:
+            self.base = values["href"]
         elif tag == "a" and values.get("href"):
             self.links.append(values["href"])
         elif tag == "form":
@@ -175,6 +179,8 @@ class _Page(HTMLParser):
             self.forms.append(self._form)
         elif self._form is None:
             return
+        elif "disabled" in values and tag in ("input", "button", "select", "textarea"):
+            return  # A browser does not send disabled fields either.
         elif tag == "input":
             self._add_input(values)
         elif tag == "button" and values.get("type", "submit").lower() == "submit":
@@ -186,6 +192,7 @@ class _Page(HTMLParser):
         elif tag == "option" and self._select:
             value = values.get("value")
             self._option = value
+            self._option_selected = "selected" in values
             if value is not None:
                 self._add_option(value, "selected" in values)
         elif tag == "textarea" and values.get("name"):
@@ -230,7 +237,7 @@ class _Page(HTMLParser):
         if not text or self._skip:
             return
         if self._select and self._option is None:
-            self._add_option(text, False)  # <option>Without a value</option>
+            self._add_option(text, self._option_selected)  # <option>No value</option>
             self._option = text
         self.text.append(text)
 
@@ -312,7 +319,8 @@ def _show_page(url: str, page: _Page) -> None:
         print(f"  {line}")
     if len(page.text) > TEXT_LINES:
         print("  ... (page text shortened)")
-    links = [link for link in (_clean_url(url, href) for href in page.links) if link]
+    base = _clean_url(url, page.base) or url
+    links = [link for link in (_clean_url(base, href) for href in page.links) if link]
     if links:
         print("Links on this page:")
         for link in links[:8]:
@@ -336,7 +344,9 @@ def login(url: str, ask=input, ask_secret=getpass, timeout: float = 15.0) -> boo
             url, page = _open_page(opener, page.refresh, timeout)
             continue
 
-        target = _clean_url(url, form.action or url)
+        # An empty action means the page itself, even if it sets a base address.
+        base = _clean_url(url, page.base) or url
+        target = _clean_url(base, form.action) if form.action else url
         if target is None:
             print("This form points to an address that PortalPilot will not use.")
             break

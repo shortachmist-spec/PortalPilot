@@ -131,6 +131,34 @@ class LoginTests(unittest.TestCase):
         self.assertFalse(sent)
         self.assertIn("will not use", output)
 
+    def test_disabled_fields_are_not_sent(self):
+        Portal.pages = {
+            "/": '<form method="post"><input name="a" value="1">'
+            '<input type="hidden" name="b" value="2" disabled>'
+            '<button name="c" value="3" disabled>Off</button>'
+            '<button name="d" value="4">On</button></form>'
+        }
+        self.run_login(["", "y"])
+        data, _ = Portal.received[0]
+        self.assertEqual(data, {"a": ["1"], "d": ["4"]})
+
+    def test_selected_option_without_value_is_the_default(self):
+        Portal.pages = {
+            "/": '<form method="post"><select name="s">'
+            "<option>One</option><option selected>Two</option></select></form>"
+        }
+        self.run_login(["", "y"])
+        data, _ = Portal.received[0]
+        self.assertEqual(data, {"s": ["Two"]})
+
+    def test_base_address_of_the_page_is_used(self):
+        Portal.pages = {
+            "/": '<base href="/portal/"><a href="terms">Terms</a>'
+            '<form action="go"><input name="a"></form>'
+        }
+        _, output = self.run_login(["x", "n"])
+        self.assertIn(self.url + "portal/terms", output)
+
     def test_address_must_be_web_address(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(portalpilot.main(["login", "--url", "file:///etc/passwd"]), 2)
