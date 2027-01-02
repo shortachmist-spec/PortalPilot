@@ -204,6 +204,17 @@ class LoginTests(unittest.TestCase):
         self.assertIn("1. North house", output)
         self.assertIn("1. One day", output)
 
+    def test_portal_that_answers_in_place_can_be_opened(self):
+        # The login page comes back directly, without a redirect or an address.
+        real_detect = portalpilot.detect
+        probes = [(self.url, 204, "")]
+        with mock.patch.object(
+            portalpilot, "detect", lambda **_: real_detect(probes=probes)
+        ), mock.patch.object(portalpilot, "login", return_value=False) as login:
+            with contextlib.redirect_stdout(io.StringIO()):
+                portalpilot.main(["login"])
+        self.assertEqual(login.call_args.args[0], self.url)
+
     def test_address_must_be_web_address(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(portalpilot.main(["login", "--url", "file:///etc/passwd"]), 2)

@@ -17,7 +17,7 @@ import stat
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from getpass import getpass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -49,6 +49,8 @@ EXIT_CODES = {ONLINE: 0, PORTAL: 1, OFFLINE: 3}
 class Detection:
     state: str
     login_url: str | None = None
+    # Set if the login page came back in place of the test page, without a redirect.
+    page_url: str | None = field(default=None, compare=False)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -112,7 +114,8 @@ def detect(probes=PROBES, timeout: float = 5.0) -> Detection:
             parser = _MetaRefresh()
             parser.feed(body)
             login_url = _clean_url(url, location) or _clean_url(url, parser.target)
-            return Detection(PORTAL, login_url)
+            in_place = url if status in (200, 511) and not login_url else None
+            return Detection(PORTAL, login_url, in_place)
         # Any other status is probably a problem with the probe: try the next.
     return Detection(OFFLINE)
 
@@ -215,8 +218,8 @@ class _Page(HTMLParser):
             self._add_button(values)
         elif name and kind not in ("button", "reset", "file"):
             default = "on" if kind in ("checkbox", "radio") else ""
-            field = Field(name, kind, values.get("value", default), "checked" in values)
-            self._add_field(field, values)
+            item = Field(name, kind, values.get("value", default), "checked" in values)
+            self._add_field(item, values)
 
     def _add_field(self, field, values):
         field.id = values.get("id", "")
@@ -597,10 +600,10 @@ def _run_login(args: argparse.Namespace) -> int:
         if result.state == ONLINE:
             print("Already online, there is nothing to sign in to.")
             return 0
-        if result.login_url is None:
+        url = result.login_url or result.page_url
+        if url is None:
             print("No login page address found. If you know it, use: portalpilot login --url ADDRESS")
             return EXIT_CODES[result.state]
-        url = result.login_url
     elif _clean_url(url, url) is None:
         print("The address must start with http:// or https://", file=sys.stderr)
         return 2
